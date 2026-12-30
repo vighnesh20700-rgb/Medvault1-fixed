@@ -64,9 +64,9 @@ export function HomeView({
   const dailyPinned = daily ? pinnedIds.has(daily.id) : false;
   const nowStr = new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
 
-  const latestMs = files.reduce((max, f) => Math.max(max, new Date(f.createdTime).getTime() || 0), 0);
+  const latestMs = files.reduce((max, f) => Math.max(max, Date.parse(f.createdTime) || 0), 0);
   const newest = [...files]
-    .sort((a, b) => new Date(b.createdTime).getTime() - new Date(a.createdTime).getTime())
+    .sort((a, b) => (Date.parse(b.createdTime) || 0) - (Date.parse(a.createdTime) || 0))
     .slice(0, 4);
 
   const recentItems = history

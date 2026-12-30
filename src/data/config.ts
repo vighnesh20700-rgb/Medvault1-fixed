@@ -328,8 +328,9 @@ function refreshIndex() {
   return payload;
 }
 
-function doGet() {
-  const cached = CacheService.getScriptCache().get('pdf_index');
+function doGet(e) {
+  const force = e && e.parameter && e.parameter.refresh === '1';
+  const cached = force ? null : CacheService.getScriptCache().get('pdf_index');
   return ContentService
     .createTextOutput(cached || refreshIndex())
     .setMimeType(ContentService.MimeType.JSON);

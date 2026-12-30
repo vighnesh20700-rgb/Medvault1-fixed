@@ -43,8 +43,10 @@ export function AccountModal({ open, googleClientId, onClose, onSignIn }: Accoun
       return;
     }
     setShowNote(false);
+    let cancelled = false;
 
     const renderBtn = () => {
+      if (cancelled) return;
       const api = window.google?.accounts?.id;
       if (!api || !gsiTargetRef.current) return;
       try {
@@ -52,10 +54,10 @@ export function AccountModal({ open, googleClientId, onClose, onSignIn }: Accoun
           client_id: cid,
           callback: (resp) => {
             const payload = decodeJwtPayload(resp.credential);
-            if (!payload) return;
+            if (!payload || !payload.sub) return;
             onSignIn({
               id: `g_${payload.sub}`,
-              name: payload.name || payload.email,
+              name: payload.name || payload.email || 'Google User',
               email: payload.email || '',
               picture: payload.picture || '',
               provider: 'google',
@@ -70,19 +72,30 @@ export function AccountModal({ open, googleClientId, onClose, onSignIn }: Accoun
           shape: 'pill',
         });
       } catch {
-        setShowNote(true);
+        if (!cancelled) setShowNote(true);
       }
+    };
+
+    const handleError = () => {
+      if (!cancelled) setShowNote(true);
     };
 
     if (window.google?.accounts?.id) {
       renderBtn();
-      return;
+      return () => {
+        cancelled = true;
+      };
     }
 
     const existing = document.querySelector<HTMLScriptElement>('script[data-gsi="true"]');
     if (existing) {
       existing.addEventListener('load', renderBtn);
-      return () => existing.removeEventListener('load', renderBtn);
+      existing.addEventListener('error', handleError);
+      return () => {
+        cancelled = true;
+        existing.removeEventListener('load', renderBtn);
+        existing.removeEventListener('error', handleError);
+      };
     }
 
     const script = document.createElement('script');
@@ -90,9 +103,14 @@ export function AccountModal({ open, googleClientId, onClose, onSignIn }: Accoun
     script.async = true;
     script.defer = true;
     script.dataset.gsi = 'true';
-    script.onload = renderBtn;
-    script.onerror = () => setShowNote(true);
+    script.addEventListener('load', renderBtn);
+    script.addEventListener('error', handleError);
     document.head.appendChild(script);
+    return () => {
+      cancelled = true;
+      script.removeEventListener('load', renderBtn);
+      script.removeEventListener('error', handleError);
+    };
   }, [open, googleClientId, onSignIn]);
 
   if (!open) return null;

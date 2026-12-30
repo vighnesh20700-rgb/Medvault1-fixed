@@ -82,9 +82,47 @@ function setCachedPdf(id: string, buffer: Buffer): void {
   pdfCacheBytes += buffer.length;
 }
 
+const MAX_PDF_BYTES = 40 * 1024 * 1024;
+
+async function readResponseWithLimit(
+  upstream: globalThis.Response,
+  maxBytes: number
+): Promise<Buffer> {
+  const contentLength = Number(upstream.headers.get('content-length') || '0');
+  if (contentLength > maxBytes) {
+    throw new Error('PDF exceeds maximum allowed size');
+  }
+
+  if (!upstream.body || typeof upstream.body.getReader !== 'function') {
+    const buffer = Buffer.from(await upstream.arrayBuffer());
+    if (buffer.length > maxBytes) {
+      throw new Error('PDF exceeds maximum allowed size');
+    }
+    return buffer;
+  }
+
+  const reader = upstream.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('PDF exceeds maximum allowed size');
+      }
+      chunks.push(value);
+    }
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)), total);
+}
+
 async function fetchDrivePdf(id: string): Promise<Buffer> {
   let url = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(id)}`;
   const maxRedirects = 5;
+  let confirmAttempted = false;
 
   for (let i = 0; i <= maxRedirects; i++) {
     const parsed = new URL(url);
@@ -94,9 +132,8 @@ async function fetchDrivePdf(id: string): Promise<Buffer> {
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 20000);
-    let upstream: globalThis.Response;
     try {
-      upstream = await fetch(url, {
+      const upstream = await fetch(url, {
         method: 'GET',
         redirect: 'manual',
         signal: controller.signal,
@@ -104,47 +141,43 @@ async function fetchDrivePdf(id: string): Promise<Buffer> {
           'User-Agent': 'MedVault-Reader/1.0',
         },
       });
+
+      if (upstream.status >= 300 && upstream.status < 400) {
+        const location = upstream.headers.get('location');
+        if (!location) throw new Error('Missing redirect location');
+        url = new URL(location, url).toString();
+        continue;
+      }
+
+      if (!upstream.ok) {
+        throw new Error(`Upstream status ${upstream.status}`);
+      }
+
+      const buffer = await readResponseWithLimit(upstream, MAX_PDF_BYTES);
+
+      if (isPdfBuffer(buffer)) {
+        return buffer;
+      }
+
+      // Handle Google Drive large-file confirmation page once (may occur after a redirect)
+      const contentType = upstream.headers.get('content-type') || '';
+      if (!confirmAttempted && contentType.includes('text/html')) {
+        confirmAttempted = true;
+        const html = buffer.toString('utf8');
+        const confirmMatch =
+          html.match(/name="confirm"\s+value="([^"]+)"/) || html.match(/confirm=([0-9A-Za-z_-]+)/);
+        const uuidMatch = html.match(/name="uuid"\s+value="([^"]+)"/);
+        if (confirmMatch) {
+          const extra = uuidMatch ? `&uuid=${encodeURIComponent(uuidMatch[1])}` : '';
+          url = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(id)}&export=download&confirm=${encodeURIComponent(confirmMatch[1])}${extra}`;
+          continue;
+        }
+      }
+
+      throw new Error('Document is not a readable PDF');
     } finally {
       clearTimeout(timer);
     }
-
-    if (upstream.status >= 300 && upstream.status < 400) {
-      const location = upstream.headers.get('location');
-      if (!location) throw new Error('Missing redirect location');
-      url = new URL(location, url).toString();
-      continue;
-    }
-
-    if (!upstream.ok) {
-      throw new Error(`Upstream status ${upstream.status}`);
-    }
-
-    const contentLength = Number(upstream.headers.get('content-length') || '0');
-    if (contentLength > 40 * 1024 * 1024) {
-      throw new Error('PDF exceeds maximum allowed size');
-    }
-
-    const arrayBuffer = await upstream.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-
-    if (isPdfBuffer(buffer)) {
-      return buffer;
-    }
-
-    // Handle Google Drive large-file confirmation page if encountered once
-    const contentType = upstream.headers.get('content-type') || '';
-    if (i === 0 && contentType.includes('text/html')) {
-      const html = buffer.toString('utf8');
-      const confirmMatch = html.match(/confirm=([0-9A-Za-z_-]+)/);
-      const uuidMatch = html.match(/name="uuid"\s+value="([^"]+)"/);
-      if (confirmMatch) {
-        const extra = uuidMatch ? `&uuid=${encodeURIComponent(uuidMatch[1])}` : '';
-        url = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(id)}&export=download&confirm=${encodeURIComponent(confirmMatch[1])}${extra}`;
-        continue;
-      }
-    }
-
-    throw new Error('Document is not a readable PDF');
   }
 
   throw new Error('Too many redirects fetching PDF');
@@ -167,15 +200,20 @@ function loadPersistedTiers(): Record<string, GuideTier> {
 }
 
 function savePersistedTiers(map: Map<string, GuideTier>): void {
+  const tmpFile = `${TIER_CACHE_FILE}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
   try {
     const obj: Record<string, GuideTier> = {};
     for (const [id, tier] of map.entries()) {
       obj[id] = tier;
     }
-    const tmpFile = `${TIER_CACHE_FILE}.tmp`;
     fs.writeFileSync(tmpFile, JSON.stringify(obj, null, 2), 'utf8');
     fs.renameSync(tmpFile, TIER_CACHE_FILE);
   } catch (err) {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {
+      // Ignore cleanup error
+    }
     console.warn('Could not persist tier cache:', err instanceof Error ? err.message : err);
   }
 }
@@ -313,7 +351,6 @@ async function classifyBatchWithAI(
     throw new Error('Gemini did not return valid classifications for the requested guides');
   }
 
-  savePersistedTiers(aiTierCache);
   return result;
 }
 
@@ -330,6 +367,9 @@ async function classifyGuidesWithAI(
   for (const part of results) {
     Object.assign(merged, part);
   }
+  if (Object.keys(merged).length > 0) {
+    savePersistedTiers(aiTierCache);
+  }
   return merged;
 }
 
@@ -343,10 +383,18 @@ let libraryFiles: DriveFile[] = [...SEED_FILES];
 let libraryUpdatedAt = '';
 let lastLibrarySyncMs = 0;
 let inFlightLibrarySync: Promise<SyncResult> | null = null;
+let inFlightSyncForced = false;
 
 async function syncDriveLibraryAndClassify(forceRefresh = false): Promise<SyncResult> {
-  if (inFlightLibrarySync) return inFlightLibrarySync;
+  if (inFlightLibrarySync) {
+    if (forceRefresh && !inFlightSyncForced) {
+      await inFlightLibrarySync;
+      return syncDriveLibraryAndClassify(true);
+    }
+    return inFlightLibrarySync;
+  }
 
+  inFlightSyncForced = forceRefresh;
   inFlightLibrarySync = (async (): Promise<SyncResult> => {
     const baseUrl = APP_CONFIG.appsScriptUrl;
     const sep = baseUrl.includes('?') ? '&' : '?';
@@ -424,6 +472,7 @@ async function syncDriveLibraryAndClassify(forceRefresh = false): Promise<SyncRe
     })
     .finally(() => {
       inFlightLibrarySync = null;
+      inFlightSyncForced = false;
     });
 
   return inFlightLibrarySync;

@@ -329,6 +329,8 @@ export function PdfReaderModal({
   const [showThumbnails, setShowThumbnails] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement>(null);
+  const currentPageRef = useRef<number>(1);
+  currentPageRef.current = currentPage;
   const pageElsRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const visibleRatiosRef = useRef<Map<number, number>>(new Map());
   const observerRef = useRef<IntersectionObserver | null>(null);
@@ -522,13 +524,11 @@ export function PdfReaderModal({
           }
         }
         const mostVisible = selectMostVisiblePage(ratios);
-        if (mostVisible !== null) {
-          setCurrentPage((prev) => {
-            if (prev === mostVisible) return prev;
-            setPageInput(String(mostVisible));
-            scheduleProgress(guideId, mostVisible, numPages);
-            return mostVisible;
-          });
+        if (mostVisible !== null && currentPageRef.current !== mostVisible) {
+          currentPageRef.current = mostVisible;
+          setCurrentPage(mostVisible);
+          setPageInput(String(mostVisible));
+          scheduleProgress(guideId, mostVisible, numPages);
         }
       },
       {
@@ -688,10 +688,10 @@ export function PdfReaderModal({
       } else if (e.key === '0') {
         e.preventDefault();
         handleFitWidth();
-      } else if (e.key.toLowerCase() === 'r' && !e.ctrlKey && !e.metaKey) {
+      } else if (e.key.toLowerCase() === 'r' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         handleRotate();
-      } else if (e.key.toLowerCase() === 'f' && !e.ctrlKey && !e.metaKey) {
+      } else if (e.key.toLowerCase() === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         setFullscreen((prev) => !prev);
       }
@@ -913,6 +913,7 @@ export function PdfReaderModal({
             <button
               type="button"
               onClick={() => setDim((d) => !d)}
+              aria-label={dim ? 'Disable night dim filter' : 'Enable night dim filter'}
               aria-pressed={dim}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition cursor-pointer whitespace-nowrap ${
                 dim

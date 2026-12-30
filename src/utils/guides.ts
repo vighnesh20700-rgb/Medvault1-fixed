@@ -203,7 +203,7 @@ export function filterGuides(
 export function sortGuides(list: GuideItem[], sort: SortOption): GuideItem[] {
   const copy = [...list];
   if (sort === 'newest') {
-    copy.sort((a, b) => new Date(b.createdTime).getTime() - new Date(a.createdTime).getTime());
+    copy.sort((a, b) => (Date.parse(b.createdTime) || 0) - (Date.parse(a.createdTime) || 0));
   } else if (sort === 'alpha') {
     copy.sort((a, b) => a.displayTitle.localeCompare(b.displayTitle));
   } else {
@@ -261,7 +261,9 @@ export function decodeJwtPayload(token: string): Record<string, string> | null {
   try {
     const part = token.split('.')[1];
     if (!part) return null;
-    const base64 = part.replace(/-/g, '+').replace(/_/g, '/');
+    const unpadded = part.replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (unpadded.length % 4)) % 4;
+    const base64 = `${unpadded}${'='.repeat(padLen)}`;
     const binary = atob(base64);
     const decoded = decodeURIComponent(
       binary

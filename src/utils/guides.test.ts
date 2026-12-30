@@ -16,6 +16,7 @@ import {
   formatCountdown,
   buildRequestText,
   accountStorageKey,
+  decodeJwtPayload,
   getUserInitials,
 } from './guides';
 import { SEED_FILES } from '../data/seedFiles';
@@ -148,4 +149,50 @@ test('formatCountdown, buildRequestText, accountStorageKey, and getUserInitials'
     'mv_acct_u_a_b@x.com'
   );
   assert.equal(getUserInitials('Dr. Vighnesh'), 'DV');
+});
+
+test('sortGuides newest places invalid createdTime last without NaN ordering', () => {
+  const enriched = enrichFiles([
+    {
+      id: 'invalid-date-id',
+      title: 'Invalid Date.pdf',
+      fileSize: 100,
+      createdTime: 'not-a-date',
+      folderId: 'f1',
+      folderName: 'EMS GUIDES',
+    },
+    {
+      id: 'valid-date-id-1',
+      title: 'Valid Newer.pdf',
+      fileSize: 100,
+      createdTime: '2026-12-20T00:00:00.000Z',
+      folderId: 'f1',
+      folderName: 'EMS GUIDES',
+    },
+    {
+      id: 'valid-date-id-2',
+      title: 'Valid Older.pdf',
+      fileSize: 100,
+      createdTime: '2026-12-10T00:00:00.000Z',
+      folderId: 'f1',
+      folderName: 'EMS GUIDES',
+    },
+  ]);
+  const sorted = sortGuides(enriched, 'newest');
+  assert.deepEqual(
+    sorted.map((g) => g.id),
+    ['valid-date-id-1', 'valid-date-id-2', 'invalid-date-id']
+  );
+});
+
+test('decodeJwtPayload handles unpadded base64url payloads safely', () => {
+  const payload = { sub: '12345', name: 'Dr. Test', email: 'test@example.com' };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8')
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+  const token = `hdr.${encoded}.sig`;
+  assert.deepEqual(decodeJwtPayload(token), payload);
+  assert.equal(decodeJwtPayload('malformed'), null);
 });

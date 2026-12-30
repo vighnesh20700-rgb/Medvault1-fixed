@@ -119,7 +119,7 @@ export default function App() {
     return saved && saved.email ? saved : null;
   });
 
-  const initialAcct = useMemo(() => loadAccount(user), []);
+  const [initialAcct] = useState(() => loadAccount(user));
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(() => initialAcct.pinned);
   const [readingHistory, setReadingHistory] = useState<ReadingHistoryEntry[]>(() =>
     sanitizeReadingHistory(safeGet<unknown>('mv_reading_history', []))
@@ -150,6 +150,12 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const shieldTimerRef = useRef<number | null>(null);
   const toastSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   const showToast = useCallback((text: string, kind: ToastKind = 'ok') => {
     toastSeqRef.current += 1;
@@ -339,19 +345,41 @@ export default function App() {
         // Custom Apps Script feed URL configured in Sync & Edit
         const sep = gasUrl.includes('?') ? '&' : '?';
         const feedUrl = silent ? gasUrl : `${gasUrl}${sep}refresh=1&t=${Date.now()}`;
-        const res = await fetch(feedUrl, { redirect: 'follow', cache: 'no-store' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const raw = await res.text();
-        let data: { files?: DriveFile[] };
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 15000);
+        let raw: string;
         try {
-          data = JSON.parse(raw) as { files?: DriveFile[] };
+          const res = await fetch(feedUrl, {
+            redirect: 'follow',
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          raw = await res.text();
+        } finally {
+          window.clearTimeout(timer);
+        }
+        let data: { files?: unknown };
+        try {
+          data = JSON.parse(raw) as { files?: unknown };
         } catch {
           throw new Error('Invalid JSON (check deployment access is Anyone)');
         }
-        if (Array.isArray(data.files) && data.files.length > 0) {
+        const cleanFiles = Array.isArray(data.files)
+          ? data.files.filter(
+              (item): item is DriveFile =>
+                Boolean(item) &&
+                typeof item === 'object' &&
+                typeof (item as DriveFile).id === 'string' &&
+                (item as DriveFile).id.trim().length > 0 &&
+                typeof (item as DriveFile).title === 'string' &&
+                (item as DriveFile).title.trim().length > 0
+            )
+          : [];
+        if (cleanFiles.length > 0) {
           const known = new Set(baseFiles.map((f) => f.id));
-          const added = data.files.filter((f) => !known.has(f.id)).length;
-          const enriched = enrichFiles(data.files, aiCache);
+          const added = cleanFiles.filter((f) => !known.has(f.id)).length;
+          const enriched = enrichFiles(cleanFiles, aiCache);
           const ts = Date.now();
           // Show newly synced PDFs immediately; classify in background without blocking the list
           setBaseFiles(enriched);
@@ -562,16 +590,24 @@ export default function App() {
       if (head && head.id === guideId && head.lastPage === page && head.numPages === numPages) {
         return prev;
       }
-      const next = upsertReadingHistory(prev, {
+      return upsertReadingHistory(prev, {
         id: guideId,
         lastPage: page,
         numPages,
         openedAt: Date.now(),
       });
-      safeSet('mv_reading_history', next);
-      return next;
     });
   }, []);
+
+  // Persist reading history outside state updater (StrictMode-safe)
+  const historyMountedRef = useRef(false);
+  useEffect(() => {
+    if (!historyMountedRef.current) {
+      historyMountedRef.current = true;
+      return;
+    }
+    safeSet('mv_reading_history', readingHistory);
+  }, [readingHistory]);
 
   const handleSearchChange = (value: string) => {
     setSearch(value);
@@ -588,28 +624,24 @@ export default function App() {
   };
 
   const handleTogglePin = (id: string) => {
-    setPinnedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-        showToast('Removed from Saved Guides', 'info');
-      } else {
-        next.add(id);
-        showToast('Saved to your personal list');
-      }
-      persistAccount(user, next, prefs);
-      return next;
-    });
+    const next = new Set(pinnedIds);
+    const removed = next.has(id);
+    if (removed) {
+      next.delete(id);
+    } else {
+      next.add(id);
+    }
+    setPinnedIds(next);
+    persistAccount(user, next, prefs);
+    showToast(removed ? 'Removed from Saved Guides' : 'Saved to your personal list', removed ? 'info' : 'ok');
   };
 
   const handleToggleTheme = () => {
-    setIsDark((prev) => {
-      const nextDark = !prev;
-      const nextPrefs: UserPrefs = { ...prefs, theme: nextDark ? 'dark' : 'light' };
-      setPrefs(nextPrefs);
-      persistAccount(user, pinnedIds, nextPrefs);
-      return nextDark;
-    });
+    const nextDark = !isDark;
+    const nextPrefs: UserPrefs = { ...prefs, theme: nextDark ? 'dark' : 'light' };
+    setIsDark(nextDark);
+    setPrefs(nextPrefs);
+    persistAccount(user, pinnedIds, nextPrefs);
   };
 
   const handleSignIn = useCallback(
@@ -670,16 +702,30 @@ export default function App() {
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const data = JSON.parse(String(reader.result)) as StoredAccountData;
-        const nextPins = Array.isArray(data.pinned) ? new Set(data.pinned) : pinnedIds;
-        const nextPrefs: UserPrefs =
-          data.prefs && typeof data.prefs === 'object'
-            ? {
-                ...DEFAULT_PREFS,
-                ...data.prefs,
-                sort: normalizeSortOption(data.prefs.sort),
-              }
-            : prefs;
+        const parsed: unknown = JSON.parse(String(reader.result));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Backup must be a JSON object');
+        }
+        const data = parsed as StoredAccountData;
+        const nextPins = Array.isArray(data.pinned)
+          ? new Set(
+              data.pinned
+                .filter((item): item is string => typeof item === 'string')
+                .map((s) => s.trim())
+                .filter(Boolean)
+            )
+          : pinnedIds;
+        const rawPrefs = data.prefs && typeof data.prefs === 'object' && !Array.isArray(data.prefs)
+          ? data.prefs
+          : null;
+        const nextPrefs: UserPrefs = rawPrefs
+          ? {
+              theme: rawPrefs.theme === 'dark' || rawPrefs.theme === 'light' ? rawPrefs.theme : DEFAULT_PREFS.theme,
+              view: rawPrefs.view === 'list' || rawPrefs.view === 'grid' ? rawPrefs.view : DEFAULT_PREFS.view,
+              sort: normalizeSortOption(rawPrefs.sort),
+              readerDim: typeof rawPrefs.readerDim === 'boolean' ? rawPrefs.readerDim : DEFAULT_PREFS.readerDim,
+            }
+          : prefs;
         setPinnedIds(nextPins);
         setPrefs(nextPrefs);
         setIsDark(nextPrefs.theme === 'dark');
